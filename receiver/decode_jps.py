@@ -25,18 +25,17 @@ from cssrlib.gnss import Obs, rCST, gpst2time, uSIG, copy_buff
 from cssrlib.rawnav import rcvDec, rcvOpt
 
 
+_IS_TXT = bytes(1 if 0x30 <= i <= 0x7e else 0 for i in range(256))
+_IS_HEX = bytes(1 if (0x30 <= i <= 0x39 or 0x41 <= i <= 0x46) else 0 for i in range(256))
+_ROT2 = tuple(((i << 2) | (i >> 6)) & 0xff for i in range(256))
+
+
 def istxt(c):
-    if '0' <= chr(c) and chr(c) <= '~':
-        return True
-    return False
+    return bool(_IS_TXT[c])
 
 
 def ishex(c):
-    if '0' <= chr(c) and chr(c) <= '9':
-        return True
-    if 'A' <= chr(c) and chr(c) <= 'F':
-        return True
-    return False
+    return bool(_IS_HEX[c])
 
 
 class GNSS(IntEnum):
@@ -192,7 +191,7 @@ class jps(rcvDec):
                          rSigRnx('EL8X'), rSigRnx('EL6X')],
                 uTYP.D: [rSigRnx('ED1X'), rSigRnx('ED5X'), rSigRnx('ED7X'),
                          rSigRnx('ED8X'), rSigRnx('ED6X')],
-                uTYP.S: [rSigRnx('ES1X'), rSigRnx('ES5X'), rSigRnx('GS7X'),
+                uTYP.S: [rSigRnx('ES1X'), rSigRnx('ES5X'), rSigRnx('ES7X'),
                          rSigRnx('ES8X'), rSigRnx('ES6X')],
             }
         if 'C' in gnss_t:
@@ -238,21 +237,41 @@ class jps(rcvDec):
                 if sig_.sig == uSIG.L1E:
                     self.sidx_l1cb = k
 
+        self.skip_crc = False
+        self.is_irn = np.zeros(0, dtype=bool)
+        self.prn_l1cb_set = set(self.prn_l1cb)
+        self.nsig_max = max(
+            (len(self.sig_tab[s][uTYP.L]) for s in self.sig_tab), default=0)
+        self.sig_map = {}
+        for ssid, sys_ in self.gnss2sys_t.items():
+            if sys_ not in self.sig_tab:
+                continue
+            tlist = self.types[ssid - 1]
+            entries = []
+            for kk, sig_ in enumerate(self.sig_tab[sys_][uTYP.L]):
+                if sig_.sig in tlist:
+                    idx = tlist.index(sig_.sig)
+                    is_qzs_l1c = (sys_ == uGNSS.QZS and self.sidx_l1cb > 0
+                                  and sig_.sig == uSIG.L1C)
+                    entries.append((kk, idx, is_qzs_l1c))
+            self.sig_map[ssid] = entries
+
         if opt is not None:
             self.init_param(opt=opt, prefix=prefix)
 
     def crc8(self, src, cnt):
         res = 0
-        for k in range(cnt):
-            res = (((res << 2) | (res >> 6)) ^ src[k]) & 0xff
-        return ((res << 2) | (res >> 6)) & 0xff
+        rot2 = _ROT2
+        for b in src[:cnt]:
+            res = rot2[res] ^ b
+        return rot2[res]
 
     def sync(self, buff, k):
-        c = chr(buff[k])
-        if (c == '\r' or c == '\n') and istxt(buff[k+1]) and istxt(buff[k+2]) \
-           and ishex(buff[k+3]) and ishex(buff[k+4]) and ishex(buff[k+5]):
-            return True
-        return False
+        b = buff[k]
+        return ((b == 13 or b == 10)
+                and _IS_TXT[buff[k+1]] and _IS_TXT[buff[k+2]]
+                and _IS_HEX[buff[k+3]] and _IS_HEX[buff[k+4]]
+                and _IS_HEX[buff[k+5]])
 
     def decode_eph(self, buff, sys, len_):
         j = 5
@@ -325,88 +344,107 @@ class jps(rcvDec):
 
         obs.time = gpst2time(self.week, self.tow)
 
-        nsig_max = 0
-        for s in self.sig_tab:
-            if len(self.sig_tab[s][uTYP.L]) > nsig_max:
-                nsig_max = len(self.sig_tab[s][uTYP.L])
-
+        nsig_max = self.nsig_max
         self.nsig[uTYP.C] = nsig_max
         self.nsig[uTYP.L] = nsig_max
         self.nsig[uTYP.D] = nsig_max
         self.nsig[uTYP.S] = nsig_max
 
-        obs.sat = []
+        obs_sat = []
+        sat2idx = {}
         nsat = len(self.prn)
 
-        obs.P = np.zeros((nsat, self.nsig[uTYP.C]), dtype=np.float64)
-        obs.L = np.zeros((nsat, self.nsig[uTYP.L]), dtype=np.float64)
-        obs.D = np.zeros((nsat, self.nsig[uTYP.D]), dtype=np.float64)
-        obs.S = np.zeros((nsat, self.nsig[uTYP.S]), dtype=np.float64)
-        obs.lli = np.zeros((nsat, self.nsig[uTYP.L]), dtype=np.int32)
+        obs_P = np.zeros((nsat, nsig_max), dtype=np.float64)
+        obs_L = np.zeros((nsat, nsig_max), dtype=np.float64)
+        obs_D = np.zeros((nsat, nsig_max), dtype=np.float64)
+        obs_S = np.zeros((nsat, nsig_max), dtype=np.float64)
+        obs_lli = np.zeros((nsat, nsig_max), dtype=np.int32)
+
+        sys_arr = self.sys
+        prn_arr = self.prn
+        gnss2sys = self.gnss2sys_t
+        sig_map = self.sig_map
+        pr_arr = self.pr
+        cp_arr = self.cp
+        dp_arr = self.dp
+        cno_arr = self.CNO
+        code_arr = self.code
+        clight = rCST.CLIGHT
+        navic_wa = self.navic_work_around
+        prn_l1cb_set = self.prn_l1cb_set
+        sidx_l1cb = self.sidx_l1cb
+
         j = 0
         kr = 0
         for k in range(nsat):
-            if self.sys[k] == GNSS.GLO:
+            ssid = sys_arr[k]
+            if ssid == GNSS.GLO:
                 prn = self.osn[kr]
                 kr += 1
             else:
-                prn = self.prn[k]
+                prn = prn_arr[k]
 
-            sys = self.gnss2sys_t[self.sys[k]]
-            if sys not in self.sig_tab.keys():
+            if ssid not in sig_map:
                 continue
+            sys = gnss2sys[ssid]
             if sys == uGNSS.GLO and prn == 255:
                 continue
-            if sys == uGNSS.SBS and self.prn[k] > 156:
+            if sys == uGNSS.SBS and prn_arr[k] > 156:
                 continue
-            if sys == uGNSS.IRN:
-                pass
+
             sat = prn2sat(sys, prn)
-            if sat in obs.sat:
-                jn = obs.sat.index(sat)
-            else:
+            jn = sat2idx.get(sat)
+            if jn is None:
                 jn = j
-
-            for kk, sig_ in enumerate(self.sig_tab[sys][uTYP.L]):
-                if sig_.sig in self.types[self.sys[k]-1]:
-                    # L1C/A -> L1C/B for QZS in prn_l1cb
-                    if sys == uGNSS.QZS and prn in self.prn_l1cb and \
-                            self.sidx_l1cb > 0 and sig_.sig == uSIG.L1C:
-                        kk_ = self.sidx_l1cb
-                    else:
-                        kk_ = kk
-
-                    idx = self.types[self.sys[k]-1].index(sig_.sig)
-                    obs.P[jn][kk_] = self.pr[k][idx]*rCST.CLIGHT
-                    obs.L[jn][kk_] = self.cp[k][idx]
-                    obs.D[jn][kk_] = self.dp[k][idx]
-                    obs.S[jn][kk_] = self.CNO[k][idx]
-                    if self.code[k][idx] & 0x0020:
-                        obs.lli[jn][kk_] += 1
-
-            if sat not in obs.sat:
-                obs.sat += [sat]
+                sat2idx[sat] = j
+                obs_sat.append(sat)
                 j += 1
 
-        nsat = len(obs.sat)
-        obs.P = obs.P[:nsat]
-        obs.L = obs.L[:nsat]
-        obs.D = obs.D[:nsat]
-        obs.S = obs.S[:nsat]
-        obs.lli = obs.lli[:nsat]
+            is_qzs_l1cb = (sys == uGNSS.QZS and prn in prn_l1cb_set)
+            is_irn_wa = (navic_wa and sys == uGNSS.IRN)
+            pr_k = pr_arr[k]
+            cp_k = cp_arr[k]
+            dp_k = dp_arr[k]
+            cno_k = cno_arr[k]
+            code_k = code_arr[k]
+
+            for kk, idx, is_qzs_l1c in sig_map[ssid]:
+                kk_ = sidx_l1cb if (is_qzs_l1c and is_qzs_l1cb) else kk
+                flg = int(code_k[idx])
+                prv = pr_k[idx]
+                if (flg & 0x0800) or (is_irn_wa and np.isnan(prv)):
+                    obs_P[jn, kk_] = 0.0
+                    obs_L[jn, kk_] = 0.0
+                else:
+                    obs_P[jn, kk_] = prv * clight
+                    obs_L[jn, kk_] = cp_k[idx]
+                obs_D[jn, kk_] = dp_k[idx]
+                obs_S[jn, kk_] = cno_k[idx]
+                if flg & 0x0020:
+                    obs_lli[jn, kk_] += 1
+
+        nsat = len(obs_sat)
+        obs.P = obs_P[:nsat]
+        obs.L = obs_L[:nsat]
+        obs.D = obs_D[:nsat]
+        obs.S = obs_S[:nsat]
+        obs.lli = obs_lli[:nsat]
 
         obs.P[np.isnan(obs.P)] = 0
         obs.L[np.isnan(obs.L)] = 0
         obs.D[np.isnan(obs.D)] = 0
         obs.S[np.isnan(obs.S)] = 0
 
-        obs.sat = np.array(obs.sat, dtype=int)
+        obs.sat = np.array(obs_sat, dtype=int)
         obs.sort()
 
         return obs
 
     def decode_nd(self, buff, sys=uGNSS.GPS):
         if sys not in self.sys_t:
+            return 0
+        if not self.flg_rnxnav and not (sys == uGNSS.GPS and self.flg_gpslnav) \
+                and self.monlevel < 2:
             return 0
 
         prn, time_, type_, len_ = st.unpack_from('<BLBB', buff, 5)
@@ -453,12 +491,15 @@ class jps(rcvDec):
             if self.monlevel > 1:
                 print("[{:2s}] {:}".format(head, buff[5:5+len_].decode()))
 
-        elif self.crc8(buff, len_-1) != buff[-1]:
+        elif not self.skip_crc and self.crc8(buff, len_-1) != buff[-1]:
             print("cs error")
             return -1
 
         if head == '~~':  # receiver time [RT] (epoch start)
             self.tod = st.unpack_from('<L', buff, 5)[0]*1e-3
+            self.CNO.fill(0.0)
+            self.CNOd.fill(0.0)
+            self.code.fill(0)
             if self.monlevel > 1:
                 print("[RT] tod={:.1f}".format(self.tod))
         elif head == 'RE':
@@ -514,6 +555,7 @@ class jps(rcvDec):
                 #  print("{:d} {:3d}".format(sys[k],prn[k]))
             self.sys = sys
             self.prn = prn
+            self.is_irn = (np.array(sys) == GNSS.IRN)
         elif head == 'SI':  # satellite index (obsolete)
             nsat = (len_-6)//1
             # si = st.unpack_from('b'*nsat, buff, 5)
@@ -546,6 +588,8 @@ class jps(rcvDec):
             self.decode_nd(buff, sys=uGNSS.QZS)
 
         elif head == 'xd':  # QZSS L6 Message Data
+            if not self.flg_qzsl6 and self.monlevel <= 1:
+                return 0
             prn, time_, type_, len_ = st.unpack_from('<BLBB', buff, 5)
             if self.monlevel > 1:
                 print("[xd] prn={:d} tow={:d} type={:d} len={:d}".
@@ -561,6 +605,9 @@ class jps(rcvDec):
 
             # errCorr = st.unpack_from('<B', buff, 12+len_)
         elif head == 'cd':  # BeiDou Navigation data
+            if not self.flg_rnxnav and not self.flg_bdsb2b \
+                    and self.monlevel < 2:
+                return 0
             prn, time_, type_, len_ = st.unpack_from('<BLBB', buff, 5)
             time_ = (time_ + 14) % 604800  # BDST -> GPST
             ch = type_ & 0x3f
@@ -608,6 +655,8 @@ class jps(rcvDec):
             self.decode_nd(buff, sys=uGNSS.GPS)
 
         elif head == 'id':  # NavIC Navigation data
+            if not self.flg_rnxnav and self.monlevel < 2:
+                return 0
             prn, time_, type_, len_ = st.unpack_from('<BLBB', buff, 5)
             sat = prn2sat(uGNSS.IRN, prn)
             # type 0 - L5, 1 - S, 2 - reserved(L1), 3 - L1
@@ -642,6 +691,8 @@ class jps(rcvDec):
                 print(f"[id] time={time_:6d} prn={prn:2d} type={type_}")
 
         elif head == 'lD':  # Glonass Raw Navigation data
+            if not self.flg_rnxnav and self.monlevel < 2:
+                return 0
             svn, fcn, time_, type_, len_ = st.unpack_from('<BbLBB', buff, 5)
             # type 0 - L1, 2 - L2C, 3 - P1, 4 - P2
             msg = st.unpack_from('>'+len_*'L', buff, 13)
@@ -671,6 +722,8 @@ class jps(rcvDec):
                 print(f"[lD] time={time_:6d} svn={svn:2d} fcn{fcn:2d} " +
                       f"type={type_}")
         elif head == 'ud':  # Glonass CDMA Raw Navigation data
+            if not self.flg_rnxnav and self.monlevel < 2:
+                return 0
             prn, time_, type_, len_ = st.unpack_from('<BLBB', buff, 5)
             # type: 0 - L1, 1 - L2, 3 - L3
             sat = prn2sat(uGNSS.GLO, prn)
@@ -695,6 +748,10 @@ class jps(rcvDec):
                 print(f"[ud] time={time_:6d} prn={prn:2d} type={type_}")
 
         elif head == 'ED':  # Galileo Raw Navigation data
+            if not self.flg_rnxnav and not self.flg_galinav \
+                    and not self.flg_galfnav and not self.flg_gale6 \
+                    and self.monlevel < 2:
+                return 0
             prn, time_, type_, len_ = st.unpack_from('<BLBB', buff, 5)
             sat = prn2sat(uGNSS.GAL, prn)
             if self.monlevel >= 2:
@@ -747,6 +804,8 @@ class jps(rcvDec):
                                 hexlify(buff[12:]).decode()))
 
         elif head == 'WD':  # SBAS Navigation data
+            if not self.flg_sbas and self.monlevel < 2:
+                return 0
             prn, time_, type_, len_ = st.unpack_from('<BLBB', buff, 5)
             if self.monlevel >= 2:
                 print("[WD] prn={:d} tow={:d} type={:d}".
@@ -839,15 +898,19 @@ class jps(rcvDec):
         elif head[0] == 's' and head[1] in self.ch_t.keys():  # CNO x 256
             ch = self.ch_t[head[1]]
             nsat = (len_-6)//2
-            self.CNO[0:nsat, ch] = st.unpack_from('<'+'h'*nsat, buff, 5)
+            cnr = np.array(st.unpack_from('<'+'H'*nsat, buff, 5), dtype=float)
+            cnr[cnr == 0xffff] = 0.0
+            self.CNO[0:nsat, ch] = cnr / 256.0
             if self.monlevel >= 2:
                 print("[{:2s}] nsat={:d}".format(head, nsat))
 
         elif head[0] == 'j' and head[1] in self.ch_t.keys():  # CNO x 256 data
             ch = self.ch_t[head[1]]
             nsat = (len_-6)//2
-            self.CNO[0:nsat, ch] = st.unpack_from('<'+'h'*nsat, buff, 5)
-            if self.monlevel >= 1:
+            cnr = np.array(st.unpack_from('<'+'H'*nsat, buff, 5), dtype=float)
+            cnr[cnr == 0xffff] = 0.0
+            self.CNOd[0:nsat, ch] = cnr / 256.0
+            if self.monlevel >= 2:
                 print("[{:2s}] nsat={:d}".format(head, nsat))
 
         elif head == 'ID':  # ionosphere delay
@@ -860,7 +923,7 @@ class jps(rcvDec):
             nsat = (len_-6)//2
             self.prc[0:nsat, ch] = st.unpack_from('<'+'h'*nsat, buff, 5)
             mode = st.unpack_from('b', buff, 5+nsat*2)[0]
-            if self.monlevel >= 1:
+            if self.monlevel >= 2:
                 print("[{:2s}] nsat={:d} mode={:d}".format(head, nsat, mode))
 
         elif head[1] == 'f' and head[0] in self.ch_t.keys():  # CP correction
@@ -868,15 +931,15 @@ class jps(rcvDec):
             nsat = (len_-6)//2
             self.cpc[0:nsat, ch] = st.unpack_from('<'+'h'*nsat, buff, 5)
             mode = st.unpack_from('b', buff, 5+nsat*2)[0]
-            if self.monlevel >= 1:
+            if self.monlevel >= 2:
                 print("[{:2s}] nsat={:d} mode={:d}".format(head, nsat, mode))
 
         elif head[0] == 'R' and head[1].lower() in self.ch_t.keys():  # PR
             ch = self.ch_t[head[1].lower()]
             nsat = (len_-6)//8
             pr_ = np.array(st.unpack_from('d'*nsat, buff, 5))
-            if self.navic_work_around:
-                pr_[((pr_ < 0) | (pr_ > 0.2))  & (np.array(self.sys) == GNSS.IRN)] = np.nan
+            if self.navic_work_around and len(self.is_irn) >= nsat:
+                pr_[((pr_ < 0.05) | (pr_ > 0.2)) & self.is_irn[:nsat]] = np.nan
             if head[1] == 'X':  # [RX]
                 self.PR_REF[:nsat] = pr_
             else:
@@ -887,8 +950,8 @@ class jps(rcvDec):
             ch = self.ch_t[head[1].lower()]
             nsat = (len_-6)//8
             cp_ = np.array(st.unpack_from('d'*nsat, buff, 5))
-            if self.navic_work_around:
-                cp_[((cp_ < 0) | (cp_ > 1.0)) & (np.array(self.sys) == GNSS.IRN)] = np.nan
+            if self.navic_work_around and len(self.is_irn) >= nsat:
+                cp_[((cp_ < 0) | (cp_ > 5.0e8)) & self.is_irn[:nsat]] = np.nan
             self.cp[:nsat, ch] = cp_
 
         elif head[0] == 'c' and head[1] in self.ch_t.keys():
@@ -910,10 +973,12 @@ class jps(rcvDec):
             # C/N [dB-Hz]
             ch = self.ch_t[head[1]]
             nsat = (len_-6)//1
-            cnr = st.unpack_from('b'*nsat, buff, 5)
+            cnr = st.unpack_from('B'*nsat, buff, 5)
             for k in range(nsat):
-                if cnr[k] == -1:
+                if cnr[k] == 255:
+                    self.CNO[k, ch] = 0.0
                     continue
+                self.CNO[k, ch] = float(cnr[k])
                 if self.monlevel >= 2:
                     print("{:2s} {:d} {:3d} {:3d}".
                           format(head, self.sys[k], self.prn[k], cnr[k]))
@@ -925,6 +990,7 @@ class jps(rcvDec):
             cnr = st.unpack_from('B'*nsat, buff, 5)
             for k in range(nsat):
                 if cnr[k] == 255:
+                    self.CNO[k, ch] = 0.0
                     continue
                 self.CNO[k, ch] = cnr[k]*0.25
         # elif head == 'SE':  # security (skip)
@@ -976,6 +1042,7 @@ def decode(f, opt, args):
     prefix = str(Path(bdir) / prefix) if bdir else prefix
     jpsdec = jps(opt=opt, prefix=prefix, gnss_t=args.gnss)
     jpsdec.monlevel = 1
+    jpsdec.skip_crc = getattr(args, 'skip_crc', False)
 
     # jpsdec.prn_ref = 199
     jpsdec.prn_ref = -1
@@ -994,13 +1061,19 @@ def decode(f, opt, args):
         msg = f.read(blen)
         maxlen = len(msg)-5
         # maxlen = 400000
-        for k in range(maxlen):
-            stat = jpsdec.sync(msg, k)
-            if not stat:
+        sync = jpsdec.sync
+        dec = jpsdec.decode
+        k = 0
+        while k < maxlen:
+            if not sync(msg, k):
+                k += 1
                 continue
             k += 1
             len_ = int(msg[k+2:k+5], 16)+5
-            jpsdec.decode(msg[k:k+len_], len_)
+            if k + len_ > len(msg):
+                break
+            if dec(msg[k:k+len_], len_) == -1:
+                continue
             k += len_
 
     jpsdec.file_close()
@@ -1031,6 +1104,12 @@ def main():
     parser.add_argument("--useL1CB", action='store_true',
                         help="use L1C/B as like L1C/A for QZS")
 
+    parser.add_argument("--no-nav", action='store_true',
+                        help="Skip navigation/raw message decoding (RINEX obs only)")
+
+    parser.add_argument("--skip-crc", action='store_true',
+                        help="Skip CRC8 checksum verification for faster decoding")
+
     # Retrieve all command line arguments
     #
     args = parser.parse_args()
@@ -1038,20 +1117,20 @@ def main():
     opt = rcvOpt()
 
     opt.flg_rnxobs = True
-    opt.flg_rnxnav = True
+    opt.flg_rnxnav = not args.no_nav
 
-    opt.flg_gale6 = True
-    opt.flg_galinav = True
+    opt.flg_gale6 = not args.no_nav
+    opt.flg_galinav = not args.no_nav
     opt.flg_galfnav = False
 
-    opt.flg_qzsl6 = True
+    opt.flg_qzsl6 = not args.no_nav
 
     opt.flg_bdsb1c = False
-    opt.flg_bdsb2b = True
+    opt.flg_bdsb2b = not args.no_nav
 
-    opt.flg_sbas = True
+    opt.flg_sbas = not args.no_nav
 
-    opt.flg_gpslnav = True
+    opt.flg_gpslnav = not args.no_nav
 
     opt.useL1CB = args.useL1CB
 

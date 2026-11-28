@@ -3,16 +3,18 @@
 """
 u-blox Receiver UBX messages decoder
 
- [1] u-blox X20 HPG 2.02, High precision GNSS receiver
+ [1] u-blox X20 HPG 2.12, High precision GNSS receiver
+     Interface description, UBXDOC-304424225-21799, R01
+ [2] u-blox X20 HPG 2.02, High precision GNSS receiver
      Interface description, UBXDOC-304424225-19967, R02, September, 2025
 
 @author Rui Hirokawa
 """
 
 import argparse
-from binascii import hexlify
 import bitstruct.c as bs
 from glob import glob
+from itertools import accumulate
 import multiprocessing as mp
 import numpy as np
 import os
@@ -23,6 +25,64 @@ from cssrlib.gnss import uGNSS, uTYP, prn2sat, Obs, rSigRnx, gpst2time, uSIG
 from cssrlib.rawnav import rcvDec, rcvOpt
 
 CPSTD_VALID = 0.2           # stdev threshold of valid carrier-phase
+
+_ST_LEN = st.Struct('<H')
+_ST_CLSID = st.Struct('<BB')
+_ST_RAWX_HDR = st.Struct('<dHbBBB')
+_ST_RAWX_MEAS = st.Struct('<ddfBBBBHBBBBB')
+_ST_SFRBX_HDR = st.Struct('<BBBBBBB')
+_ST_L6_HDR = st.Struct('<BBHLBBH')
+_ST_TIMEGPS = st.Struct('<LlhbBL')
+
+_SWAP_ST = {n: (st.Struct(f'<{n}L'), st.Struct(f'>{n}L'))
+            for n in (3, 4, 8, 9, 10, 16, 19)}
+
+
+def _swap_u32(buff, offset, n):
+    pair = _SWAP_ST.get(n)
+    if pair is None:
+        pair = (st.Struct(f'<{n}L'), st.Struct(f'>{n}L'))
+        _SWAP_ST[n] = pair
+    return pair[1].pack(*pair[0].unpack_from(buff, offset))
+
+
+_GNSS_T = {
+    0: uGNSS.GPS,
+    1: uGNSS.SBS,
+    2: uGNSS.GAL,
+    3: uGNSS.BDS,
+    5: uGNSS.QZS,
+    6: uGNSS.GLO,
+    7: uGNSS.IRN,
+}
+
+
+def _build_sat_lut():
+    ranges = {
+        0: (uGNSS.GPS, 1, 32, 0),
+        1: (uGNSS.SBS, 120, 158, 0),
+        2: (uGNSS.GAL, 1, 36, 0),
+        3: (uGNSS.BDS, 1, 63, 0),
+        5: (uGNSS.QZS, 1, 10, 192),
+        6: (uGNSS.GLO, 1, 32, 0),
+        7: (uGNSS.IRN, 1, 14, 0),
+    }
+    lut = []
+    for gnss in range(8):
+        if gnss not in ranges:
+            lut.append(tuple((uGNSS.NONE, 0, 0) for _ in range(256)))
+            continue
+        sys, lo, hi, ofst = ranges[gnss]
+        row = []
+        for svid in range(256):
+            prn = svid + ofst
+            sat = prn2sat(sys, prn) if lo <= svid <= hi else 0
+            row.append((sys, prn, sat))
+        lut.append(tuple(row))
+    return tuple(lut)
+
+
+_SAT_LUT = _build_sat_lut()
 
 
 class ubx(rcvDec):
@@ -49,12 +109,15 @@ class ubx(rcvDec):
             uGNSS.IRN: {0: uSIG.L5A}
         }
 
+        use_l1cb = getattr(self, 'useL1CB', False)
+        qzs_sigs = ([uSIG.L1C, uSIG.L2L, uSIG.L5Q] if use_l1cb
+                    else [uSIG.L1C, uSIG.L1E, uSIG.L2L, uSIG.L5Q])
         obs_tbl = {
             uGNSS.GPS: [uSIG.L1C, uSIG.L2L, uSIG.L5Q],
             uGNSS.SBS: [uSIG.L1C],
             uGNSS.GAL: [uSIG.L1C, uSIG.L5Q, uSIG.L7Q, uSIG.L6B],
             uGNSS.BDS: [uSIG.L1P, uSIG.L5P, uSIG.L6I],
-            uGNSS.QZS: [uSIG.L1C, uSIG.L2L, uSIG.L5Q],
+            uGNSS.QZS: qzs_sigs,
             uGNSS.GLO: [uSIG.L1C, uSIG.L2C],
             uGNSS.IRN: [uSIG.L5A],
         }
@@ -87,278 +150,276 @@ class ubx(rcvDec):
                 self.sig_tab[sys][uTYP.D].append(rSigRnx(sys, uTYP.D, sig))
                 self.sig_tab[sys][uTYP.S].append(rSigRnx(sys, uTYP.S, sig))
 
-        self.bds_cnv1 = {}
-        for k in range(uGNSS.BDSMAX):
-            self.bds_cnv1[k] = bytearray(124)
+        self.nsig_max = max(
+            (len(self.sig_tab[s][uTYP.L]) for s in self.sig_tab), default=0)
+        self.nsig[uTYP.C] = self.nsig_max
+        self.nsig[uTYP.L] = self.nsig_max
+        self.nsig[uTYP.D] = self.nsig_max
+        self.nsig[uTYP.S] = self.nsig_max
+
+        self.sig_idx = {}
+        for gnss, sys in _GNSS_T.items():
+            if sys not in self.sig_tab:
+                continue
+            lst = self.sig_tab[sys][uTYP.L]
+            for sigid, sig_dict in self.sig_t[sys].items():
+                sig = sig_dict[uTYP.L]
+                if sig in lst:
+                    self.sig_idx[(gnss, sigid)] = lst.index(sig)
+        if use_l1cb and uGNSS.QZS in self.sig_tab:
+            self.sig_idx[(5, 12)] = 0
+
+        self.bds_cnv1 = {k: bytearray(124) for k in range(uGNSS.BDSMAX + 1)}
+        self.skip_crc = False
+        self.lockt = {}
+        self.halfc = {}
+        self.has_nav = any((
+            self.flg_rnxnav, self.flg_gpslnav, self.flg_gpscnav,
+            self.flg_qzslnav, self.flg_qzscnav, self.flg_gale6,
+            self.flg_galinav, self.flg_galfnav, self.flg_bdsb1c,
+            self.flg_bdsb2a, self.flg_bdsd12, self.flg_gloca, self.flg_sbas,
+        ))
 
     def sync(self, buff, k):
         return buff[k] == 0xB5 and buff[k+1] == 0x62
 
     def msg_len(self, msg, k):
-        return st.unpack_from('<H', msg, k+4)[0]+8
+        return _ST_LEN.unpack_from(msg, k+4)[0]+8
 
     def check_crc(self, msg, k):
-        len_ = st.unpack_from('<H', msg, k+4)[0]+8
+        len_ = _ST_LEN.unpack_from(msg, k+4)[0]+8
+        if k + len_ > len(msg):
+            return False
         i = k+len_-2
-        cka_, ckb_ = msg[i:i+2]
-        cka = ckb = 0
-        for j in range(len_-4):
-            cka += msg[k+j+2]
-            cka &= 0xff
-            ckb += cka
-            ckb &= 0xff
-
-        if cka_ != cka or ckb_ != ckb:
+        s = msg[k+2:i]
+        if (sum(s) & 0xff) != msg[i] or (sum(accumulate(s)) & 0xff) != msg[i+1]:
             if self.monlevel > 0:
                 print("checksum error.")
             return False
         return True
 
     def svid2prn(self, gnss, svid):
-        gnss_t = {0: uGNSS.GPS, 1: uGNSS.SBS, 2: uGNSS.GAL, 3: uGNSS.BDS,
-                  5: uGNSS.QZS, 6: uGNSS.GLO, 7: uGNSS.IRN}
-        sys = gnss_t[gnss]
-        if sys == uGNSS.QZS:
-            prn = svid + 192
-        else:
-            prn = svid
+        sys = _GNSS_T.get(gnss, uGNSS.NONE)
+        prn = svid + 192 if sys == uGNSS.QZS else svid
         return sys, prn
 
     def decode_obs(self, buff, k=6):
         obs = Obs()
         obs.sig = self.sig_tab
 
-        nsig_max = 0
-        for s in self.sig_tab:
-            if len(self.sig_tab[s][uTYP.L]) > nsig_max:
-                nsig_max = len(self.sig_tab[s][uTYP.L])
-
+        nsig_max = self.nsig_max
         self.nsig[uTYP.C] = nsig_max
         self.nsig[uTYP.L] = nsig_max
         self.nsig[uTYP.D] = nsig_max
         self.nsig[uTYP.S] = nsig_max
 
-        obs.sat = np.empty(0, dtype=np.int32)
-
-        tow, wn, leapS, nm, stat, ver = st.unpack_from('<dHbBBB', buff, k)
+        tow, wn, leapS, nm, stat, ver = _ST_RAWX_HDR.unpack_from(buff, k)
         k += 16
 
         obs.time = gpst2time(wn, tow)
         self.tow = tow
         self.week = wn
 
-        pr = {}
-        cp = {}
-        dp = {}
-        lli = {}
-        cn = {}
+        P = np.zeros((nm, nsig_max), dtype=np.float64)
+        L = np.zeros((nm, nsig_max), dtype=np.float64)
+        D = np.zeros((nm, nsig_max), dtype=np.float64)
+        S = np.zeros((nm, nsig_max), dtype=np.float64)
+        lli_arr = np.zeros((nm, nsig_max), dtype=np.int32)
 
-        for i in range(nm):
-            pr_, cp_, dop_, gnss, svid, sigid, freqid = st.unpack_from(
-                '<ddfBBBB', buff, k)
-            k += 24
+        sat_row = {}
+        sat_list = []
+        sig_idx = self.sig_idx
+        sat_lut = _SAT_LUT
+        lockt_map = self.lockt
+        halfc_map = self.halfc
+        unpack_meas = _ST_RAWX_MEAS.unpack_from
 
-            locktime, cn0, sig_pr, sig_cp, sig_dop, trk = st.unpack_from(
-                '<HBBBBB', buff, k)
-            k += 8
+        for _ in range(nm):
+            pr_, cp_, dop_, gnss, svid, sigid, freqid, \
+                locktime, cn0, sig_pr, sig_cp, sig_dop, trk = \
+                unpack_meas(buff, k)
+            k += 32
 
-            sig_cp *= 0.004
+            idx = sig_idx.get((gnss, sigid))
+            if idx is None or gnss >= 8:
+                continue
+
+            sys, prn, sat = sat_lut[gnss][svid]
+            if sat == 0:
+                continue
+
             # tracking status:
-            # b0: pr-valid
-            # b1: cp-valid
-            # b2: half-cycle valid
-            # b3: half-cycle subtracted from phase
+            # b0: pr-valid, b1: cp-valid, b2: half-cycle valid, b3: subHalfCyc
             if (trk & 1) == 0:
                 pr_ = 0.0
-            if (trk & 2) == 0 or cp_ == -0.5 or (sig_cp > CPSTD_VALID):
+            cp_std = sig_cp & 0x0f
+            if ((trk & 2) == 0 or cp_ == -0.5 or cp_std == 0x0f or
+                    cp_std * 0.004 > CPSTD_VALID):
                 cp_ = 0.0
 
-            sys, prn = self.svid2prn(gnss, svid)
+            key = (sat, idx)
+            if cp_ != 0.0:
+                halfc = trk & 8
+                prev_l = lockt_map.get(key)
+                prev_h = halfc_map.get(key)
+                slip = 0x01 if (
+                    locktime == 0 or
+                    (prev_l is not None and locktime < prev_l) or
+                    (prev_h is not None and halfc != prev_h)
+                ) else 0
+                lockt_map[key] = locktime
+                halfc_map[key] = halfc
+            else:
+                slip = 0x01 if locktime == 0 else 0
+                if key in lockt_map:
+                    lockt_map[key] = 65535
 
-            if sys not in self.sig_tab:
-                continue
+            lli_ = slip | (0x02 if (trk & 4) == 0 else 0)
 
-            if sys == uGNSS.GLO and svid == 255:
-                continue
+            row = sat_row.get(sat)
+            if row is None:
+                row = len(sat_list)
+                sat_row[sat] = row
+                sat_list.append(sat)
 
-            # ch = freqid-7 if sys == uGNSS.GLO else 0
-            sat = prn2sat(sys, prn)
-            sig = self.sig_t[sys][sigid][uTYP.L]
+            P[row, idx] = pr_
+            L[row, idx] = cp_
+            D[row, idx] = dop_
+            S[row, idx] = cn0
+            lli_arr[row, idx] = lli_
 
-            if sig not in self.sig_tab[sys][sig.typ]:
-                if self.monlevel > 1:
-                    print("skip code={:}".format(sig))
-                continue
-            idx = self.sig_tab[sys][sig.typ].index(sig)
-
-            if sat not in pr.keys():
-                pr[sat] = {}
-                cp[sat] = {}
-                dp[sat] = {}
-                lli[sat] = {}
-                cn[sat] = {}
-
-            slip = 0x01 if locktime == 0 else 0
-            halfv = 0x02 if (trk & 4) == 0 else 0
-            # halfc = 0x80 if (trk & 8) != 0 else 0
-
-            lli_ = slip + halfv
-
-            pr[sat][idx] = pr_
-            cp[sat][idx] = cp_
-            dp[sat][idx] = dop_
-            lli[sat][idx] = lli_
-            cn[sat][idx] = cn0
-
-            if sat not in obs.sat:
-                obs.sat = np.append(obs.sat, sat)
-
-            # print(f"OBS {gnss}:{prn:3d} {svid} {sigid:2d}")
-
-        nsat = len(obs.sat)
-        if nsat == 0:
+        if not sat_list:
             return None
 
-        obs.sat.sort()
-        obs.P = np.zeros((nsat, self.nsig[uTYP.C]), dtype=np.float64)
-        obs.L = np.zeros((nsat, self.nsig[uTYP.L]), dtype=np.float64)
-        obs.D = np.zeros((nsat, self.nsig[uTYP.D]), dtype=np.float64)
-        obs.S = np.zeros((nsat, self.nsig[uTYP.S]), dtype=np.float64)
-        obs.lli = np.zeros((nsat, self.nsig[uTYP.L]), dtype=np.int32)
-
-        for k, sat in enumerate(obs.sat):
-            for i in pr[sat].keys():
-                obs.P[k][i] = pr[sat][i]
-                obs.L[k][i] = cp[sat][i]
-                obs.D[k][i] = dp[sat][i]
-                obs.S[k][i] = cn[sat][i]
-                obs.lli[k][i] = lli[sat][i]
+        sat_arr = np.array(sat_list, dtype=np.int32)
+        order = np.argsort(sat_arr)
+        obs.sat = sat_arr[order]
+        obs.P = P[order]
+        obs.L = L[order]
+        obs.D = D[order]
+        obs.S = S[order]
+        obs.lli = lli_arr[order]
 
         return obs
 
     def decode_nav(self, buff, k=6):
-        if self.week == -1:
+        if self.week == -1 or not self.has_nav:
             return None
 
         gnss, svid, sigid, freqid, len_, ch, ver = \
-            st.unpack_from('<BBBBBBB', buff, k)
+            _ST_SFRBX_HDR.unpack_from(buff, k)
         k += 8
 
-        sys, prn = self.svid2prn(gnss, svid)
-        sat = prn2sat(sys, prn)
+        if len_ == 0 or k + len_ * 4 > len(buff) - 2 or gnss >= 8:
+            return None
 
-        msg = st.unpack_from('>'+len_*'L', buff, 14)
-        b = bytes(np.array(msg, dtype='uint32'))
+        sys, prn, sat = _SAT_LUT[gnss][svid]
+        if sat == 0:
+            return None
+
         fh_ = None
         eph = None
         geph = None
         seph = None
         type_ = sigid
         blen = len_*4
+
         if sys == uGNSS.GPS:
             if sigid == 0 and self.flg_gpslnav:  # L1C/A
+                b = _swap_u32(buff, k, len_)
                 fh_ = self.fh_gpslnav
                 type_ = 0
-                eph = self.rn.decode_gps_lnav(self.week, self.tow, sat, b)
+                if self.flg_rnxnav:
+                    eph = self.rn.decode_gps_lnav(self.week, self.tow, sat, b)
             elif sigid == 4 and self.flg_gpscnav:  # L2M
+                b = _swap_u32(buff, k, len_)
                 fh_ = self.fh_gpscnav
                 type_ = 1
                 # eph = self.rn.decode_gps_cnav(self.week, self.tow, sat, b)
             elif sigid == 6 and self.flg_gpscnav:  # L5I
+                b = _swap_u32(buff, k, len_)
                 fh_ = self.fh_gpscnav
                 type_ = 2
-                eph = self.rn.decode_gps_cnav(self.week, self.tow, sat, b)
+                if self.flg_rnxnav:
+                    eph = self.rn.decode_gps_cnav(self.week, self.tow, sat, b)
         elif sys == uGNSS.GAL:
-            if sigid == 1 or sigid == 3:  # I/NAV
-                b_ = bytearray(b)
+            if sigid in (1, 5) and self.flg_galinav:  # I/NAV (E1B / E5bI)
+                b_ = bytearray(_swap_u32(buff, k, len_))
                 b_[15:30] = b_[16:31]  # even 128bit, odd 128bit -> skip 8bit
                 b_[30] = 0
                 b = bytes(b_)
-
-            if sigid == 1 and self.flg_galinav:  # E1B
                 fh_ = self.fh_galinav
-                type_ = 0
-                eph = self.rn.decode_gal_inav(
-                    self.week, self.tow, sat, type_, b)
-            elif sigid == 3 and self.flg_galfnav:  # E5aI
+                type_ = 0 if sigid == 1 else 2
+                if self.flg_rnxnav:
+                    eph = self.rn.decode_gal_inav(
+                        self.week, self.tow, sat, type_, b)
+            elif sigid == 3 and self.flg_galfnav:  # F/NAV (E5aI)
+                b = _swap_u32(buff, k, len_)
                 fh_ = self.fh_galfnav
                 type_ = 1
-                eph = self.rn.decode_gal_fnav(
-                    self.week, self.tow, sat, type_, b)
-            elif sigid == 5 and self.flg_galinav:  # E5bI
-                fh_ = self.fh_galinav
-                type_ = 2
-                eph = self.rn.decode_gal_inav(
-                    self.week, self.tow, sat, type_, b)
+                if self.flg_rnxnav:
+                    eph = self.rn.decode_gal_fnav(
+                        self.week, self.tow, sat, type_, b)
             elif sigid == 8 and self.flg_gale6:  # E6B
+                b = _swap_u32(buff, k, len_)
                 fh_ = self.fh_gale6
                 type_ = 6
         elif sys == uGNSS.BDS:
-            if sigid == 0 and self.flg_bdsd12:  # B1I D1
-                type_ = 0
-                # eph = self.rn.decode_bds_d1(self.week, self.tow, sat, b)
-            elif sigid == 1 and self.flg_bdsd12:  # B1I D2
-                type_ = 0
-            elif sigid == 2 and self.flg_bdsd12:  # B2I D1
-                type_ = 1
-            elif sigid == 3 and self.flg_bdsd12:  # B2I D2
-                type_ = 1
-            elif sigid == 4 and self.flg_bdsd12:  # B3I D1
-                type_ = 2
-                # eph = self.rn.decode_bds_d1(self.week, self.tow, sat, b, 2)
-            elif sigid == 6 and self.flg_bdsb1c:  # B1Cd
+            if sigid == 6 and self.flg_bdsb1c:  # B1Cd
+                b = _swap_u32(buff, k, len_)
                 fh_ = self.fh_bdsb1c
                 type_ = 3
-
+                buf_c = self.bds_cnv1[prn]
                 if blen == 36:
-                    self.bds_cnv1[prn][76:109] = b[:33]
-                    self.bds_cnv1[prn][123] = 1
+                    buf_c[76:109] = b[:33]
+                    buf_c[123] = 1
                     blen = 0
                 elif blen == 76:
-                    self.bds_cnv1[prn][:76] = b[:76]
-                    self.bds_cnv1[prn][123] |= 2
+                    buf_c[:76] = b[:76]
+                    buf_c[123] |= 2
                     blen = 0
                 elif blen == 12:
                     prn_, soh = bs.unpack_from('u6u8', b, 0)
-                    self.bds_cnv1[prn][109] = soh
-                    b = bytes(self.bds_cnv1[prn])
-                    self.bds_cnv1[prn][123] |= 4
+                    buf_c[109] = soh
+                    b = bytes(buf_c)
+                    buf_c[123] |= 4
                     blen = 110
-                    if self.bds_cnv1[prn][123] == 7:
+                    if buf_c[123] == 7 and self.flg_rnxnav:
                         eph = self.rn.decode_bds_b1c(
                             self.week, self.tow, sat, b)
-            elif sigid == 8 and self.flg_bdsb2a:  # B2ad
-                type_ = 5
-            elif sigid == 10 and self.flg_bdsd12:  # B3I D2
-                type_ = 2
         elif sys == uGNSS.GLO:
-            freqid -= 7
-            if sigid == 0 and self.flg_gloca:  # L1 OF
-                type_ = 0
-                geph = self.rn.decode_glo_fdma(self.week, self.tow,
-                                               sat, b, freqid)
-            elif sigid == 2 and self.flg_gloca:  # L2 OF
-                type_ = 2
-                geph = self.rn.decode_glo_fdma(self.week, self.tow,
-                                               sat, b, freqid)
+            if sigid in (0, 2) and self.flg_gloca and self.flg_rnxnav:
+                b = _swap_u32(buff, k, len_)
+                freqid -= 7
+                type_ = sigid
+                geph = self.rn.decode_glo_fdma(
+                    self.week, self.tow, sat, b, freqid)
         elif sys == uGNSS.SBS:
             if sigid == 0 and self.flg_sbas:  # L1C/A
+                b = _swap_u32(buff, k, len_)
                 fh_ = self.fh_sbas
                 type_ = 0
-                seph = self.rn.decode_sbs_l1(self.week, self.tow, sat, b)
+                if self.flg_rnxnav:
+                    seph = self.rn.decode_sbs_l1(self.week, self.tow, sat, b)
         elif sys == uGNSS.QZS:
-            if sigid in [0, 12] and self.flg_qzslnav:  # L1C/A or L1C/B
+            if sigid in (0, 12) and self.flg_qzslnav:  # L1C/A or L1C/B
+                b = _swap_u32(buff, k, len_)
                 fh_ = self.fh_gpslnav
                 type_ = 0
-                eph = self.rn.decode_gps_lnav(self.week, self.tow, sat, b)
+                if self.flg_rnxnav:
+                    eph = self.rn.decode_gps_lnav(self.week, self.tow, sat, b)
             elif sigid == 4 and self.flg_qzscnav:  # L2C
+                b = _swap_u32(buff, k, len_)
                 fh_ = self.fh_gpscnav
                 type_ = 1
-                eph = self.rn.decode_gps_cnav(self.week, self.tow, sat, b)
+                if self.flg_rnxnav:
+                    eph = self.rn.decode_gps_cnav(self.week, self.tow, sat, b)
             elif sigid == 8 and self.flg_qzscnav:  # L5I
+                b = _swap_u32(buff, k, len_)
                 fh_ = self.fh_gpscnav
                 type_ = 2
-                eph = self.rn.decode_gps_cnav(self.week, self.tow, sat, b)
+                if self.flg_rnxnav:
+                    eph = self.rn.decode_gps_cnav(self.week, self.tow, sat, b)
 
         if self.flg_rnxnav:
             if eph is not None:
@@ -369,49 +430,59 @@ class ubx(rcvDec):
                 self.re.rnx_snav_body(seph, self.fh_rnxnav)
 
         if fh_ is not None and blen > 0:
-
             if sys == uGNSS.SBS:
-                itype = 0 if sigid == 0 else 1
-                self.output_sbas(prn, b[:blen], fh_, itype)
-            else:
-                if (sys in [uGNSS.GPS, uGNSS.QZS] and type_ in [1,2]) or \
-                    (sys == uGNSS.GAL and type_ in [0,2]):
-                    fh_.write("{:4d}\t{:6d}\t{:3d}\t{:1d}\t{:3d}\t{:s}\n".
-                          format(self.week, int(self.tow+0.01), prn, type_,
-                                 blen, hexlify(b[:blen]).decode()))                        
+                if sigid == 0 and blen >= 29:
+                    mt = (b[1] >> 2) & 0x3f
+                    fh_.write(
+                        f"{self.week:4d}{int(self.tow):7d}{prn:4d}"
+                        f"{mt:3d} : {b[:29].hex().upper()}\n")
                 else:
-                    fh_.write("{:4d}\t{:6d}\t{:3d}\t{:3d}\t{:s}\n".
-                          format(self.week, int(self.tow+0.01), prn,
-                                 blen, hexlify(b[:blen]).decode()))
+                    self.output_sbas(prn, b[:blen], fh_, 1)
+            else:
+                if ((sys in (uGNSS.GPS, uGNSS.QZS) and type_ in (1, 2)) or
+                        (sys == uGNSS.GAL and type_ in (0, 2))):
+                    fh_.write(
+                        f"{self.week:4d}\t{int(self.tow+0.01):6d}\t{prn:3d}"
+                        f"\t{type_:1d}\t{blen:3d}\t{b[:blen].hex()}\n")
+                else:
+                    fh_.write(
+                        f"{self.week:4d}\t{int(self.tow+0.01):6d}\t{prn:3d}"
+                        f"\t{blen:3d}\t{b[:blen].hex()}\n")
 
         if self.monlevel > 1:
             print(f"NAV gnss={gnss}:prn={svid:3d}({freqid:2d}):sig={sigid:2d}")
 
     def decode_l6msg(self, buff, k=6):
-        ver, svid, cno, timetag, gd, nc, ch = st.unpack_from(
-            'BBHLBBH', buff, k)
+        if self.week == -1 or len(buff) < k + 264:
+            return
+        ver, svid, cno, timetag, gd, nc, chinfo = \
+            _ST_L6_HDR.unpack_from(buff, k)
         k += 14
-        b = buff[k:k+250]
-        print(f"L6 {svid}:{ch}")
-        if self.flg_qzsl6:
-            self.fh_qzsl6.write("{:4d}\t{:6d}\t{:3d}\t{:1d}\t{:3d}\t{:s}\n".
-                                format(self.week, self.tow, svid, ch, 250,
-                                       hexlify(b).decode()))
+        msg_name = (chinfo >> 10) & 0x01
+        err_status = (chinfo >> 12) & 0x03
+        prn = svid + 192
+        if self.monlevel > 1:
+            print(f"L6 {prn}:{msg_name}")
+        if self.flg_qzsl6 and err_status != 2:
+            b = bytes(buff[k:k+250])
+            self.fh_qzsl6.write(
+                f"{self.week:4d}\t{int(self.tow+0.01):6d}\t{prn:3d}\t"
+                f"{msg_name:1d}\t{250:3d}\t{b.hex()}\n")
 
     def decode_timegps(self, buff, k=6):
         """ decode NAV-TIMEGPS """
-        itow, ftow, self.week, leaps, valid, tacc = \
-            st.unpack_from('<LlhbBL', buff, k)
-        k += 16
-        self.tow = itow*1e-3+ftow*1e-9
-        self.time = gpst2time(self.week, self.tow)
-        self.leaps = leaps
+        itow, ftow, week, leaps, valid, tacc = \
+            _ST_TIMEGPS.unpack_from(buff, k)
+        if (valid & 0x03) == 0x03:
+            self.week = week
+            self.tow = itow*1e-3+ftow*1e-9
+            self.time = gpst2time(self.week, self.tow)
+        if (valid & 0x04) != 0:
+            self.leaps = leaps
         return 0
 
     def decode(self, buff, len_, sys=[], prn=[]):
-        k = 2
-        cls_, id_ = st.unpack_from('<BB', buff, k)
-        k += 4
+        cls_, id_ = _ST_CLSID.unpack_from(buff, 2)
 
         # print(f"cls={cls_:2x} id={id_:2x}")
 
@@ -426,7 +497,8 @@ class ubx(rcvDec):
                     self.re.rnx_obs_header(obs.time, self.fh_rnxobs)
                     self.re.rnx_obs_body(obs, self.fh_rnxobs)
             elif id_ == 0x13:  # UBX-RXM-SFRBX
-                self.decode_nav(buff)
+                if self.has_nav:
+                    self.decode_nav(buff)
             elif id_ == 0x73:  # UBX-RXM-QZSSL6
                 self.decode_l6msg(buff)
         return 0
@@ -442,6 +514,7 @@ def decode(f, opt, args):
     prefix = str(Path(bdir) / prefix) if bdir else prefix
     ubxdec = ubx(opt, prefix=prefix, gnss_t=args.gnss)
     ubxdec.monlevel = 1
+    ubxdec.skip_crc = getattr(args, 'skip_crc', False)
     nep = 0
     nep_max = 0
 
@@ -459,23 +532,33 @@ def decode(f, opt, args):
     blen = os.path.getsize(path)
     with open(path, 'rb') as f:
         msg = f.read(blen)
-        maxlen = len(msg)-8
-        # maxlen = 7000000+10000
+        mv = memoryview(msg)
+        find = msg.find
+        unpack_len = _ST_LEN.unpack_from
+        skip_crc = ubxdec.skip_crc
+        mon = ubxdec.monlevel
+        dec = ubxdec.decode
         k = 0
-        while k < maxlen:
-            stat = ubxdec.sync(msg, k)
-            if not stat:
-                k += 1
-                continue
-            len_ = ubxdec.msg_len(msg, k)
-            if k+len_ >= maxlen:
+        while True:
+            k = find(b'\xb5b', k)
+            if k < 0 or k + 8 > blen:
                 break
-
-            if not ubxdec.check_crc(msg, k):
-                k += 1
+            len_ = unpack_len(msg, k+4)[0] + 8
+            if k + len_ > blen:
+                k += 2
                 continue
 
-            ubxdec.decode(msg[k:k+len_], len_)
+            if not skip_crc:
+                i = k + len_ - 2
+                s = msg[k+2:i]
+                if ((sum(s) & 0xff) != msg[i] or
+                        (sum(accumulate(s)) & 0xff) != msg[i+1]):
+                    if mon > 0:
+                        print("checksum error.")
+                    k += 2
+                    continue
+
+            dec(mv[k:k+len_], len_)
             k += len_
 
             nep += 1
@@ -507,6 +590,15 @@ def main():
     parser.add_argument("-j", "--jobs", default=int(mp.cpu_count() / 2),
                         type=int, help='Max. number of parallel processes')
 
+    parser.add_argument("--useL1CB", action='store_true',
+                        help="use L1C/B as like L1C/A for QZS")
+
+    parser.add_argument("--no-nav", action='store_true',
+                        help="Skip navigation/raw message decoding (RINEX obs only)")
+
+    parser.add_argument("--skip-crc", action='store_true',
+                        help="Skip Fletcher-8 checksum verification for faster decoding")
+
     # Retrieve all command line arguments
     #
     args = parser.parse_args()
@@ -514,34 +606,40 @@ def main():
     opt = rcvOpt()
 
     opt.flg_rnxobs = True
-    opt.flg_rnxnav = True
+    opt.flg_rnxnav = not args.no_nav
 
-    opt.flg_gpslnav = True
-    opt.flg_gpscnav = True
+    opt.flg_gpslnav = not args.no_nav
+    opt.flg_gpscnav = not args.no_nav
 
     opt.flg_qzsl6 = False
-    opt.flg_qzslnav = True
-    opt.flg_qzscnav = True
+    opt.flg_qzslnav = not args.no_nav
+    opt.flg_qzscnav = not args.no_nav
     opt.flg_qzsl1s = False
 
-    opt.flg_gale6 = True
-    opt.flg_galinav = True
-    opt.flg_galfnav = True
+    opt.flg_gale6 = not args.no_nav
+    opt.flg_galinav = not args.no_nav
+    opt.flg_galfnav = not args.no_nav
 
-    opt.flg_bdsb1c = True
+    opt.flg_bdsb1c = not args.no_nav
     opt.flg_bdsb2a = False
     opt.flg_bdsb2b = False
-    opt.flg_bdsd12 = True
+    opt.flg_bdsd12 = not args.no_nav
 
-    opt.flg_gloca = True
+    opt.flg_gloca = not args.no_nav
 
     opt.flg_irnnav = False
-    opt.flg_sbas = True
+    opt.flg_sbas = not args.no_nav
+
+    opt.useL1CB = args.useL1CB
 
     # Start processing pool
     #
-    with mp.Pool(processes=args.jobs) as pool:
-        pool.starmap(decode, [(f, opt, args) for f in glob(args.inpFileName)])
+    files = glob(args.inpFileName)
+    if len(files) == 1:
+        decode(files[0], opt, args)
+    elif files:
+        with mp.Pool(processes=args.jobs) as pool:
+            pool.starmap(decode, [(f, opt, args) for f in files])
 
 
 # Call main function
