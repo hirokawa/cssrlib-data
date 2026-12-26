@@ -122,8 +122,8 @@ def decode_rtcm(msg, intr=None, nep=1, logfile=None, maxlen=1024,
                 continue
             if not cs.checksum(msg, k, maxlen):
                 print("checksum failed.")
-                # k += 1
-                # continue
+                k += 1
+                continue
 
             cs.decode(msg[k:k+cs.len+3])
             k += cs.dlen
