@@ -130,7 +130,7 @@ def main():
     args = parser.parse_args()
 
     base_dir = os.path.dirname(os.path.abspath(__file__))
-    data_dir = os.path.join(base_dir, "../data", args.doy)
+    data_dir = os.path.join(base_dir, "../../data", args.doy)
     out_dir = os.path.join(data_dir, "interop")
     os.makedirs(out_dir, exist_ok=True)
 
