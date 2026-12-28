@@ -132,7 +132,6 @@ def main():
     base_dir = os.path.dirname(os.path.abspath(__file__))
     data_dir = os.path.join(base_dir, "../../data", args.doy)
     out_dir = os.path.join(data_dir, "interop")
-    os.makedirs(out_dir, exist_ok=True)
 
     sigs_jav = [
         rSigRnx("GC1C"), rSigRnx("GC5X"),
@@ -165,6 +164,10 @@ def main():
 
     jav_files = sorted(os.path.basename(p) for p in glob.glob(os.path.join(data_dir, "jav*[kl].obs")))
     sept_files = sorted(os.path.basename(p) for p in glob.glob(os.path.join(data_dir, "sept*[kl].obs")))
+    if not jav_files and not sept_files:
+        print(f"No observation files found in {data_dir}; skipping test.")
+        return
+    os.makedirs(out_dir, exist_ok=True)
     jav_tag = os.path.splitext(jav_files[0])[0][:-1] if jav_files else "jav"
     sept_tag = os.path.splitext(sept_files[0])[0][:-1] if sept_files else "sept"
 
